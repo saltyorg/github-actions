@@ -1,69 +1,108 @@
 {
-    "$schema": "https://docs.renovatebot.com/renovate-schema.json",
-    "extends": [
-        "config:recommended",
-        ":semanticCommits",
-        ":separateMajorReleases",
-        ":ignoreUnstable",
-        "helpers:pinGitHubActionDigests"
-    ],
-    "labels": [
-        "dependencies"
-    ],
-    "customManagers": [
-        {
-            "customType": "regex",
-            "managerFilePatterns": ["/^container-scan/action\\.yml$/", "/^jactionlint/action\\.yml$/"],
-            "matchStrings": ["# renovate: datasource=(?<datasource>\\S+) depName=(?<depName>\\S+)\\s+[A-Z_]+: (?<currentValue>v\\d+\\.\\d+\\.\\d+)" ]
-        }
-    ],
-    "packageRules": [
-        {
-            "description": "GitHub Actions updates",
-            "matchManagers": [
-                "github-actions"
-            ],
-            "groupName": "github-actions",
-            "labels": [
-                "dependencies",
-                "github-actions"
-            ]
-        },
-        {
-            "description": "Group action digest and patch updates apart from minors so the group can automerge once every CI check passes",
-            "matchManagers": [
-                "github-actions"
-            ],
-            "matchUpdateTypes": [
-                "digest",
-                "pinDigest",
-                "patch"
-            ],
-            "groupName": "github-actions patch",
-            "automerge": true,
-            "automergeType": "pr",
-            "automergeStrategy": "rebase",
-            "platformAutomerge": false,
-            "minimumReleaseAge": "3 days"
-        },
-        {
-            "description": "Digest pins keep the current release and have no release timestamp, so a release age would block them forever",
-            "matchManagers": [
-                "github-actions"
-            ],
-            "matchUpdateTypes": [
-                "pinDigest"
-            ],
-            "minimumReleaseAge": "0 days"
-        },
-        {
-            "description": "Scanner versions change security results and CI does not run them; review manually",
-            "matchDepNames": [
-                "aquasecurity/trivy",
-                "docker/scout-cli"
-            ],
-            "automerge": false
-        }
-    ],
-    "rebaseWhen": "behind-base-branch"
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:recommended",
+    ":semanticCommits",
+    ":separateMajorReleases",
+    ":ignoreUnstable",
+    "helpers:pinGitHubActionDigestsToSemver"
+  ],
+  "labels": [
+    "dependencies"
+  ],
+  "osvVulnerabilityAlerts": true,
+  "vulnerabilityAlerts": {
+    "enabled": true,
+    "minimumReleaseAge": "0 days",
+    "addLabels": [
+      "security",
+      "vulnerability"
+    ]
+  },
+  "customManagers": [
+    {
+      "customType": "regex",
+      "managerFilePatterns": [
+        "/^container-scan/action\\.yml$/",
+        "/^jactionlint/action\\.yml$/"
+      ],
+      "matchStrings": [
+        "# renovate: datasource=(?<datasource>\\S+) depName=(?<depName>\\S+)\\s+[A-Z_]+: (?<currentValue>v\\d+\\.\\d+\\.\\d+)"
+      ]
+    },
+    {
+      "customType": "regex",
+      "description": "Track the Renovate release that validates this config in CI",
+      "managerFilePatterns": [
+        "/^\\.github/workflows/renovate-config\\.yml$/"
+      ],
+      "matchStrings": [
+        "RENOVATE_VERSION: (?<currentValue>\\d+\\.\\d+\\.\\d+)"
+      ],
+      "depNameTemplate": "renovate",
+      "datasourceTemplate": "npm"
+    }
+  ],
+  "packageRules": [
+    {
+      "description": "Batch non-major GitHub Actions updates weekly and automerge once every CI check passes; majors stay separate manual PRs",
+      "matchManagers": [
+        "github-actions"
+      ],
+      "matchUpdateTypes": [
+        "digest",
+        "pinDigest",
+        "patch",
+        "minor"
+      ],
+      "groupName": "CI tooling",
+      "schedule": [
+        "* 0-5 * * 1"
+      ],
+      "automerge": true,
+      "automergeType": "pr",
+      "automergeStrategy": "rebase",
+      "platformAutomerge": false,
+      "minimumReleaseAge": "3 days",
+      "labels": [
+        "dependencies",
+        "github-actions"
+      ]
+    },
+    {
+      "description": "Batch non-major Renovate validator updates with CI tooling",
+      "matchPackageNames": [
+        "renovate"
+      ],
+      "matchUpdateTypes": [
+        "patch",
+        "minor"
+      ],
+      "groupName": "CI tooling",
+      "schedule": [
+        "* 0-5 * * 1"
+      ],
+      "automerge": true,
+      "automergeType": "pr",
+      "automergeStrategy": "rebase",
+      "platformAutomerge": false,
+      "minimumReleaseAge": "3 days"
+    },
+    {
+      "description": "Digest pins keep the current release and have no release timestamp, so a release age would block them forever",
+      "matchUpdateTypes": [
+        "pinDigest"
+      ],
+      "minimumReleaseAge": "0 days"
+    },
+    {
+      "description": "Scanner versions change security results and CI does not run Scout; review manually",
+      "matchDepNames": [
+        "aquasecurity/trivy",
+        "docker/scout-cli"
+      ],
+      "automerge": false
+    }
+  ],
+  "rebaseWhen": "behind-base-branch"
 }
