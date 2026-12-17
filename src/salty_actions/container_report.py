@@ -15,7 +15,7 @@ from .container_issues import IssueClient, IssueStore, plan_issues
 from .container_packages import digest
 from .container_scan import DIGEST, boolean, validate_target
 from .container_tools import CommandRunner, safe_error
-from .container_tracking import instant
+from .container_tracking import COMPLETE_SCANNERS, instant
 
 
 def validate_applications(value: object) -> dict:
@@ -365,6 +365,54 @@ def ensure_trusted_write(env: Mapping[str, str]) -> None:
         raise ValueError("issue writes require the default branch")
 
 
+def vendor_verified_disagreement(group: dict, assessment: dict) -> dict | None:
+    """Identify a non-KEV single-scanner Alpine finding proved fixed by vendor secdb."""
+    if (
+        group.get("kev")
+        or group.get("package_type") != "apk"
+        or not str(group.get("distro", "")).startswith("alpine/")
+    ):
+        return None
+    observations = group.get("observations") or []
+    if not observations or any(obs.get("kev") for obs in observations):
+        return None
+    targets = {(t["name"], t["platform"]): t for t in assessment.get("targets", [])}
+    by_target: dict[tuple[str, str], set[str]] = {}
+    for obs in observations:
+        by_target.setdefault((obs["name"], obs["platform"]), set()).add(obs["source"])
+    vendor_versions: set[str] = set()
+    for identity, sources in by_target.items():
+        if len(sources) != 1:
+            return None
+        target = targets.get(identity)
+        if target is None or target.get("scanners") != COMPLETE_SCANNERS:
+            return None
+        inventory = target.get("inventory", {})
+        if inventory.get("status") != "complete" or inventory.get("eosl"):
+            return None
+        availability = target.get("availability", {})
+        if availability.get("status") != "complete" or group[
+            "key"
+        ] not in availability.get("remediated", []):
+            return None
+        fix = availability.get("fixes", {}).get(group["key"], {})
+        if fix.get("status") != "fixed" or fix.get("source") != "Alpine secdb":
+            return None
+        vendor_versions.update(fix.get("versions", []))
+    return {
+        "id": group["id"],
+        "key": group["key"],
+        "package": group["package"],
+        "distro": group["distro"],
+        "scanners": sorted({obs["source"] for obs in observations}),
+        "vendor_fix": sorted(vendor_versions),
+        "targets": [
+            {"name": name, "platform": platform} for name, platform in sorted(by_target)
+        ],
+        "reason": "vendor fixed version verified; single-scanner disagreement",
+    }
+
+
 def reconcile(
     reports: list[dict],
     expected: list[dict],
@@ -386,13 +434,28 @@ def reconcile(
     # Stale evidence must not create, update, or resolve deployed-image issues.
     check_current(expected, runner or CommandRunner())
     issues = client.list_issues()
+    suppressed: list[dict] = []
+    suppressed_keys: set[str] = set()
+    active_groups = result["groups"]
+    if result["complete"]:
+        active_groups = {}
+        for key, group in result["groups"].items():
+            record = vendor_verified_disagreement(group, result["assessment"])
+            if record is not None:
+                suppressed.append(record)
+                suppressed_keys.add(key)
+            else:
+                active_groups[key] = group
+        suppressed.sort(key=lambda item: (item["id"], item["package"], item["key"]))
+    result["suppressed"] = suppressed
     actions = plan_issues(
         scope,
-        result["groups"],
+        active_groups,
         issues,
         complete=result["complete"],
         client=client,
         assessment=result["assessment"],
+        suppressed_keys=suppressed_keys,
     )
     result["actions"] = actions
     result["dry_run"] = dry_run
@@ -485,6 +548,17 @@ def main() -> int:
                     f"\n- {issue['operation']}: {issue['url']}\n"
                     for issue in result["applied"]
                 )
+                if result.get("suppressed"):
+                    stream.write(
+                        "\nSuppressed vendor-verified scanner disagreements:\n"
+                    )
+                    for item in result["suppressed"]:
+                        scanners = ", ".join(item["scanners"])
+                        vendor_fix = ", ".join(item["vendor_fix"])
+                        stream.write(
+                            f"\n- {item['id']} in {item['package']} ({item['distro']}): "
+                            f"{scanners} only; vendor fixed in {vendor_fix}\n"
+                        )
                 for message in result["errors"]:
                     stream.write(f"\nAssessment error: {safe_error(message)}\n")
                 for message in result.get("availability_errors", []):

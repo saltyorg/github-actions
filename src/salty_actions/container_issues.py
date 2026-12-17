@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Collection
 from copy import deepcopy
 from typing import Protocol
 from urllib.parse import urlencode
@@ -433,6 +434,7 @@ def plan_issues(
     complete: bool,
     client: IssueStore,
     assessment: dict | None = None,
+    suppressed_keys: Collection[str] = (),
 ) -> list[dict]:
     owned, previous_states = {}, {}
     legacy_aliases: dict[str, set[str]] = {}
@@ -551,7 +553,13 @@ def plan_issues(
         ):
             # A manually reopened issue must not immediately reclose from old proof.
             previous.update(status="review", pending=None, affected=[])
-        tracking = evolve(previous, group, assessment, complete=complete)
+        tracking = evolve(
+            previous,
+            group,
+            assessment,
+            complete=complete,
+            vendor_verified=key in suppressed_keys,
+        )
         resolved = tracking["status"] == "resolved"
         rendered = tracking.get("group") or group
         title = (

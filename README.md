@@ -457,7 +457,15 @@ packages actually offered by the configured repositories. Per-platform rows
 show whether a fix is unavailable, installable, or blocked by pins, dependencies
 or inherited-base constraints. An installable package does not establish that
 the normal build will consume it: the issue says that build input updates and
-publication remain pending. A scanner/vendor disagreement remains visible.
+publication remain pending. A non-KEV, single-scanner Alpine finding whose
+installed packages are proved fixed by Alpine's official secdb and in-container
+`apk` version comparison across every affected target (while the other scanner
+completes cleanly) is suppressed from opening or holding open issues, and is
+recorded in `suppressed` in `container-security-report.json` and the job
+summary. Existing issues for such disagreements resolve through the normal two
+spaced assessments once complete vendor proof is present. KEV findings,
+two-scanner detections, and unverified disagreements still open or stay open
+for review.
 The lookup handles source advisories that apply to installed binary subpackages.
 Advisories and source/binary aliases share identical package/version probes,
 so the request budget applies to distinct comparisons. Already-fixed versions

@@ -339,10 +339,38 @@ def matching_packages(group: dict, inventory: dict) -> list[dict]:
     ]
 
 
-def remediation(previous: dict, assessment: dict) -> list[dict] | None:
+def _previous_vendor_disagreement(previous: dict) -> bool:
+    """True when the previously tracked finding was a non-KEV single-scanner Alpine disagreement already fixed per vendor secdb."""
+    group = previous.get("group")
+    if (
+        not isinstance(group, dict)
+        or group.get("kev")
+        or group.get("package_type") != "apk"
+        or not str(group.get("distro", "")).startswith("alpine/")
+    ):
+        return False
+    observations = group.get("observations") or []
+    if not observations or any(obs.get("kev") for obs in observations):
+        return False
+    by_target: dict[tuple[str, str], set[str]] = {}
+    for obs in observations:
+        availability = obs.get("availability") or {}
+        if (
+            availability.get("source") != "Alpine secdb"
+            or availability.get("status") != "fixed"
+        ):
+            return False
+        by_target.setdefault((obs["name"], obs["platform"]), set()).add(obs["source"])
+    return bool(by_target) and all(len(sources) == 1 for sources in by_target.values())
+
+
+def remediation(
+    previous: dict, assessment: dict, *, vendor_verified: bool = False
+) -> list[dict] | None:
     group = previous.get("group")
     if not group or not previous["affected"]:
         return None
+    disagreement_verified = vendor_verified or _previous_vendor_disagreement(previous)
     targets = {(t["name"], t["platform"]): t for t in assessment["targets"]}
     proof = []
     for affected in previous["affected"]:
@@ -377,7 +405,11 @@ def remediation(previous: dict, assessment: dict) -> list[dict] | None:
             proof.append({**evidence, "reason": "package removed"})
             continue
         old = {p["name"]: p["version"] for p in affected["packages"]}
-        if any(old.get(p["name"]) == p["version"] for p in current):
+        if not disagreement_verified and any(
+            old.get(p["name"]) == p["version"] for p in current
+        ):
+            return None
+        if disagreement_verified and target.get("scanners") != COMPLETE_SCANNERS:
             return None
         availability = target.get("availability", {})
         if availability.get("status") != "complete" or group[
@@ -465,6 +497,7 @@ def evolve(
     assessment: dict | None,
     *,
     complete: bool,
+    vendor_verified: bool = False,
 ) -> dict:
     previous = copy.deepcopy(previous)
     state = (
@@ -555,7 +588,11 @@ def evolve(
                 datetime.now(timezone.utc) - instant(assessment["at"])
             ).total_seconds()
             eligible = 0 <= age <= 86400
-        proof = remediation(state, assessment) if eligible else None
+        proof = (
+            remediation(state, assessment, vendor_verified=vendor_verified)
+            if eligible
+            else None
+        )
         if proof:
             state["verification"] = proof
             baseline = digest(

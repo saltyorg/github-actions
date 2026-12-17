@@ -15,7 +15,7 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from salty_actions.container_findings import scout_findings
+from salty_actions.container_findings import scout_findings, trivy_findings
 from salty_actions.container_issues import issue_marker
 from salty_actions.container_packages import (
     PROBE,
@@ -711,6 +711,154 @@ esac
                 installer=lambda name, *args: Path(name),
             )
         self.assertFalse(any(command[:2] == ["docker", "run"] for command in calls))
+
+
+class VendorVerifiedDisagreementTests(unittest.TestCase):
+    def disagreement_report(
+        self,
+        run="100",
+        *,
+        hours_ago=18,
+        platform="linux/amd64",
+        kev=False,
+        both_scanners=False,
+        availability_status="fixed",
+        trivy_complete=True,
+    ):
+        report = report_v2(run, hours_ago=hours_ago, version="3.14.8-r0")
+        report["target"]["platform"] = platform
+        scout = scout_findings(scout_report(), kev=kev)
+        findings = list(scout)
+        if both_scanners:
+            findings.extend(trivy_findings(trivy_report()))
+        report["findings"] = findings
+        report["kev_status"] = "found" if kev else "clear"
+        if not trivy_complete:
+            report["scanners"]["trivy"] = "error"
+            report["report_status"] = "incomplete"
+            report["errors"] = ["Trivy failed"]
+        key = scout[0]["key"]
+        report["availability"] = {
+            "status": "complete",
+            "errors": [],
+            "remediated": [key] if availability_status == "fixed" else [],
+            "fixes": {
+                key: {
+                    "status": availability_status,
+                    "source": "Alpine secdb",
+                    "versions": ["3.14.8-r0"],
+                    "candidates": [],
+                }
+            },
+        }
+        return report
+
+    def test_new_vendor_verified_single_scanner_disagreement_is_suppressed_and_recorded(
+        self,
+    ):
+        client = AppliedIssues()
+        report = self.disagreement_report("100")
+        result = apply(client, report)
+        self.assertEqual(client.issues, [])
+        self.assertEqual(result["actions"], [])
+        self.assertEqual(len(result["suppressed"]), 1)
+        suppressed = result["suppressed"][0]
+        self.assertEqual(suppressed["scanners"], ["scout"])
+        self.assertEqual(suppressed["vendor_fix"], ["3.14.8-r0"])
+        self.assertEqual(
+            suppressed["targets"], [{"name": "base", "platform": "linux/amd64"}]
+        )
+
+    def test_existing_open_disagreement_resolves_after_two_spaced_assessments(self):
+        client = AppliedIssues()
+        # Seed an already-open disagreement issue (like pre-upgrade Alpine #22).
+        report_old = self.disagreement_report("100", hours_ago=12)
+        # Force creation as if opened before suppression existed (both scanners).
+        seed = self.disagreement_report("99", hours_ago=18, both_scanners=True)
+        # Rewrite the seeded issue to look like a pre-upgrade Scout-only disagreement.
+        apply(client, seed)
+        self.assertEqual(len(client.issues), 1)
+        self.assertEqual(client.issues[0]["state"], "open")
+
+        # Run 1 with vendor-verified Scout-only disagreement -> pending.
+        r1 = apply(client, report_old)
+        self.assertEqual(len(r1["suppressed"]), 1)
+        self.assertEqual(
+            (read_state(client.issues[0]["body"]) or {})["status"], "pending"
+        )
+        self.assertEqual(client.issues[0]["state"], "open")
+
+        # Run 2 >= 6 hours later (even if Scout still disagrees) -> resolved/closed.
+        r2 = apply(client, self.disagreement_report("101", hours_ago=5))
+        self.assertEqual(len(r2["suppressed"]), 1)
+        self.assertEqual(
+            (read_state(client.issues[0]["body"]) or {})["status"], "resolved"
+        )
+        self.assertEqual(client.issues[0]["state"], "closed")
+        self.assertTrue((issue_marker(client.issues[0]) or {})["resolved"])
+
+    def test_existing_disagreement_still_resolves_if_scanner_later_clears(self):
+        client = AppliedIssues()
+        # Seed an issue whose stored baseline was a Scout-only Alpine secdb fixed disagreement.
+        seed = self.disagreement_report("99", hours_ago=18, trivy_complete=False)
+        apply(client, seed)
+        self.assertEqual(len(client.issues), 1)
+        # Run 1: suppressed disagreement -> pending.
+        apply(client, self.disagreement_report("100", hours_ago=12))
+        self.assertEqual(
+            (read_state(client.issues[0]["body"]) or {})["status"], "pending"
+        )
+        # Run 2: Scout fixes its DB and goes completely clean on the same version.
+        clean = self.disagreement_report("101", hours_ago=5)
+        clean["findings"] = []
+        r2 = apply(client, clean)
+        self.assertEqual(r2["suppressed"], [])
+        self.assertEqual(
+            (read_state(client.issues[0]["body"]) or {})["status"], "resolved"
+        )
+        self.assertEqual(client.issues[0]["state"], "closed")
+
+    def test_kev_two_scanner_incomplete_and_partial_platform_disagreements_never_suppress(
+        self,
+    ):
+        for label, kwargs in (
+            ("kev", {"kev": True}),
+            ("both_scanners", {"both_scanners": True}),
+            ("incomplete", {"trivy_complete": False}),
+            ("not_available", {"availability_status": "not_available"}),
+        ):
+            with self.subTest(case=label):
+                client = AppliedIssues()
+                result = apply(client, self.disagreement_report("100", **kwargs))
+                self.assertEqual(result["suppressed"], [])
+                self.assertEqual(len(client.issues), 1)
+                self.assertEqual(client.issues[0]["state"], "open")
+
+        # Mixed platforms: amd64 fixed, arm64 not_available -> must NOT suppress.
+        client = AppliedIssues()
+        amd64 = self.disagreement_report(
+            "100", platform="linux/amd64", availability_status="fixed"
+        )
+        arm64 = self.disagreement_report(
+            "100", platform="linux/arm64", availability_status="not_available"
+        )
+        expected = [
+            {**amd64["target"], "tracking_reference": "example/base:latest"},
+            {**arm64["target"], "tracking_reference": "example/base:latest"},
+        ]
+        result = reconcile(
+            [amd64, arm64],
+            expected,
+            "containers",
+            client,
+            dry_run=False,
+            runner=lambda *args, **kwargs: json.dumps(
+                {"manifest": {"digest": amd64["target"]["image"].split("@", 1)[1]}}
+            ),
+        )
+        self.assertEqual(result["suppressed"], [])
+        self.assertEqual(len(client.issues), 1)
+        self.assertEqual(client.issues[0]["state"], "open")
 
 
 if __name__ == "__main__":
