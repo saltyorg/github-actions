@@ -17,8 +17,8 @@ runs:
       id: install
       shell: bash
       env:
-        # renovate: datasource=github-releases depName=jdx/jactionlint
-        JACTIONLINT_VERSION: v2.6.0
+        # renovate: datasource=github-releases depName=jdx/arbitre
+        JACTIONLINT_VERSION: v3.0.0
         ACTION_PATH: ${{ github.action_path }}
       run: bash "$ACTION_PATH/install.sh"
     - name: Check workflows
